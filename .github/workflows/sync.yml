@@ -1,0 +1,93 @@
+name: sync
+
+# Repository secrets: UPSTREAM_FEED (upstream release feed URL) and
+# SPARKLE_ED_PRIVATE_KEY (Ed25519 PEM used by keys.py).
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, e.g. 1.2.3 or v1.2.3 (default: latest upstream)"
+        type: string
+        default: ""
+      force:
+        description: "rebuild even if this version is already published"
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: ${{ secrets.UPSTREAM_FEED }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  publish:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine upstream version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          if [ -z "$version" ]; then
+            version=$(python3 build.py --upstream-feed "$UPSTREAM" --latest-version)
+          fi
+          version="${version#[vV]}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "already published v$version"
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "building v$version"
+          fi
+
+      - name: Install OpenSSL 3
+        if: steps.check.outputs.found == 'true'
+        shell: bash
+        run: brew install openssl@3 || true
+
+      - name: Build release
+        if: steps.check.outputs.found == 'true'
+        shell: bash
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.check.outputs.version }}"
+          python3 build.py \
+            --upstream-feed "$UPSTREAM" \
+            --version "$version" \
+            --feed-url "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/appcast.xml" \
+            --download-url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/Burrow-$version.dmg" \
+            --out dist
+
+      - name: Publish release and appcast
+        if: steps.check.outputs.found == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.check.outputs.version }}"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "v$version" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi
+          gh release create "v$version" "dist/Burrow-$version.dmg" \
+            --title "$version" --notes "" --target main
+          cp dist/appcast.xml appcast.xml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add appcast.xml
+          git commit -m "appcast $version" || true
+          git push origin HEAD:main

@@ -1,45 +1,20 @@
 #!/usr/bin/env python3
-# ---------------------------------------------------------------------------
-#  Burrow anchor resolver - no fixed build offsets
-#
-#  Sites are located from instruction patterns and structural anchors, then
-#  checked against the pristine bundle before anything is written.  A missing
-#  or ambiguous anchor aborts with the rule name.
-# ---------------------------------------------------------------------------
 """
-Burrow anchor resolver
-======================
+Burrow
+======
 
-Usage
------
     python3 patcher.py --app <bundle> --dry-run
     python3 patcher.py --app <bundle>
     python3 patcher.py --app <bundle> --verify
     python3 patcher.py --app <bundle> --revert
     python3 patcher.py --app <bundle> --list
-    ... --feed-url URL                 # point Sparkle at our own feed
-    ... --sparkle-public-key BASE64    # replace SUPublicEDKey with our EdDSA key
-
---app is required (or set BURROW_TARGET_APP).
-For --verify the reference is the backup made by the previous run,
-~/Library/Application Support/BurrowBackups/<ver>-<build>/
-(override the root with BURROW_BACKUP_ROOT).  Use --dry-run on a bundle to
-inspect it without writing.
-
-arm64 slice only; the x86_64 slice stays pristine.
-
-Plist edits: SUFeedURL (default: closed loopback), SUPublicEDKey when
---sparkle-public-key is given, SUEnableAutomaticChecks (false for the
-loopback feed, true for a custom feed), and the SMPrivilegedExecutables
-helper requirement loosened to a plain identifier.  The bundle is re-signed
-ad-hoc with its original entitlements preserved.
-
-Manual "Check for Updates" is left intact: with a real feed it works as
-usual; with the default loopback feed Sparkle reports an offline error.
+    ... --feed-url URL
+    ... --sparkle-public-key BASE64
 """
 
 import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -150,7 +125,7 @@ class MachO:
         if len(self.slice) < 32 or struct.unpack_from("<I", self.slice, 0)[0] != 0xFEEDFACF:
             raise PatchError("arm64 slice is not a 64-bit Mach-O")
         self.sections = self._find_sections()
-        text = self.sections.get("__text")
+        text = self.sections.get(("__TEXT", "__text"))
         if not text:
             raise PatchError("no __TEXT,__text section in arm64 slice")
         self.text_va, self.text_size, self.text_off = text
@@ -166,22 +141,45 @@ class MachO:
         sections = {}
         for _ in range(ncmds):
             cmd, cmdsize = struct.unpack_from("<II", sl, p)
-            if cmd == 0x19:  # LC_SEGMENT_64
+            if cmd == 0x19:
+                seg = sl[p + 8:p + 24].split(b"\0")[0].decode("ascii", "replace")
                 nsects = struct.unpack_from("<I", sl, p + 64)[0]
                 q = p + 72
                 for _ in range(nsects):
                     name = sl[q:q + 16].split(b"\0")[0].decode("ascii", "replace")
                     addr, size = struct.unpack_from("<QQ", sl, q + 32)
                     off = struct.unpack_from("<I", sl, q + 48)[0]
-                    sections[name] = (addr, size, off)
+                    sections[(seg, name)] = (addr, size, off)
                     q += 80
             p += cmdsize
         return sections
 
-    def section_range(self, name):
-        if name not in self.sections:
+    def section_range(self, name, segments=("__TEXT", "__DATA_CONST", "__DATA")):
+        for seg in segments:
+            if (seg, name) in self.sections:
+                return self.sections[(seg, name)]
+        matches = [v for (_seg, sect), v in self.sections.items() if sect == name]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
             raise PatchError("missing section %s" % name)
-        return self.sections[name]
+        raise PatchError("ambiguous section %s" % name)
+
+    def load_dylibs(self):
+        sl = self.slice
+        ncmds = u32(sl, 16)
+        p = 32
+        out = []
+        for _ in range(ncmds):
+            cmd, cmdsize = struct.unpack_from("<II", sl, p)
+            if cmd in (0xC, 0x80000018, 0x8000001F):
+                str_off = u32(sl, p + 8)
+                end = sl.find(b"\0", p + str_off, p + cmdsize)
+                if end < 0:
+                    end = p + cmdsize
+                out.append(sl[p + str_off:end].decode("utf-8", "replace"))
+            p += cmdsize
+        return out
 
     def _find_function_starts(self):
         sl = self.slice
@@ -261,21 +259,20 @@ def backup_path(version, build):
     return os.path.join(BACKUP_ROOT, "%s-%s" % (version, build))
 
 
-def injected_present(app, macho=None):
+def unexpected_dylib_present(app, macho=None):
     fw = os.path.join(app, "Contents", "Frameworks")
     if os.path.isdir(fw):
         for name in sorted(os.listdir(fw)):
-            if name.endswith(".dylib"):
-                return "a loose framework dylib is present (%s)" % name
-    raw = macho.raw if macho is not None else None
-    if raw is None:
-        try:
-            with open(binary_path(app), "rb") as fh:
-                raw = fh.read()
-        except OSError:
-            return None
-    if b"@executable_path/../Frameworks/" in raw:
-        return "a framework dylib load command is present"
+            full = os.path.join(fw, name)
+            if os.path.isfile(full) and name.endswith(".dylib"):
+                return "loose framework dylib (%s)" % name
+    try:
+        m = macho if macho is not None else MachO(binary_path(app))
+        for path in m.load_dylibs():
+            if path.startswith("@executable_path/../Frameworks/") and path.endswith(".dylib"):
+                return "framework dylib load command (%s)" % path
+    except (OSError, PatchError):
+        return None
     return None
 
 
@@ -329,9 +326,8 @@ class Resolver:
     def insn_at(self, text_rel):
         return u32(self.text, text_rel)
 
-    # -- rule: verifier core + closure guard --------------------------------
-    def resolve_verifier(self):
-        rule = "verifier (closure tail anchor)"
+    def resolve_r1(self):
+        rule = "r1"
         pat = b"".join(w2b(w) for w in CLOSURE_TAIL_WORDS)
         hits = []
         i = self.text.find(pat)
@@ -341,30 +337,26 @@ class Resolver:
         tail = self.expect_one(hits, rule)
         bl_off = tail - 4
         if bl_off < 0 or not is_bl(self.insn_at(bl_off)):
-            raise PatchError("%s: no BL before closure tail" % rule)
+            raise PatchError("%s: missing call before tail" % rule)
         entry_text_rel = (bl_target(self.insn_at(bl_off),
                                     self.m.va(self.text_off + bl_off))
                           - self.m.va_base - self.text_off)
         if entry_text_rel < 0 or entry_text_rel + 16 > self.text_size:
-            raise PatchError("%s: verifier entry out of __text range" % rule)
+            raise PatchError("%s: entry out of __text range" % rule)
         if self.insn_at(entry_text_rel) != VERIFIER_ENTRY_FIRST_WORD:
             raise PatchError(
-                "%s: verifier entry at 0x%X does not start with the expected "
-                "prologue (found %08x) - refusing to patch"
+                "%s: unexpected entry at 0x%X (%08x)"
                 % (rule, self.m.va(self.text_off + entry_text_rel),
                    self.insn_at(entry_text_rel)))
         old = self.text[entry_text_rel:entry_text_rel + 16]
         new = b"".join(w2b(w) for w in (mov_w(0, 1), mov_x_zero(1), mov_x_zero(2), RET))
-        self.add(self.text_off + entry_text_rel, old, new,
-                 "verifier core -> true verdict", "verifier")
+        self.add(self.text_off + entry_text_rel, old, new, "r1a", "r1")
         and_off = tail + 7 * 4
         self.add(self.text_off + and_off, self.text[and_off:and_off + 4],
-                 w2b(mov_w(0, 1)),
-                 "verify closure guard -> 1", "verifier")
+                 w2b(mov_w(0, 1)), "r1b", "r1")
 
-    # -- rule: licensed sync -------------------------------------------------
-    def resolve_licensed_sync(self):
-        rule = "licensed sync (cmp/cset/strb #0x70)"
+    def resolve_r2(self):
+        rule = "r2"
         hits = []
         for o in range(0, self.text_size - 12, 4):
             w_cmp = self.insn_at(o)
@@ -381,11 +373,10 @@ class Resolver:
             hits.append((o + 4, n))
         off, n = self.expect_one(hits, rule)
         self.add(self.text_off + off, self.text[off:off + 4], w2b(mov_w(n, 1)),
-                 "licensed sync: cset -> mov w%d,#1" % n, "licensed")
+                 "r2", "r2")
 
-    # -- rule: licensed init -------------------------------------------------
-    def resolve_licensed_init(self):
-        rule = "licensed init store (mov #0x200 / strh #0x70)"
+    def resolve_r3(self):
+        rule = "r3"
         hits = []
         for o in range(0, self.text_size - 8, 4):
             w_mov = self.insn_at(o)
@@ -402,11 +393,10 @@ class Resolver:
         old_word = self.insn_at(off)
         new_word = (old_word & ~(0xFFFF << 5)) | (0x201 << 5)
         self.add(self.text_off + off, self.text[off:off + 4], w2b(new_word),
-                 "licensed init: imm 0x200 -> 0x201 (licensed=true)", "licensed")
+                 "r3", "r3")
 
-    # -- rule: status storage ------------------------------------------------
-    def resolve_license_status_assign(self):
-        rule = "LicenseStatus assignWithCopy wrapper"
+    def resolve_r4(self):
+        rule = "r4"
         sl = self.m.slice
         names = []
         i = sl.find(b"LicenseStatus\0")
@@ -414,7 +404,7 @@ class Resolver:
             names.append(i)
             i = sl.find(b"LicenseStatus\0", i + 1)
         if not names:
-            raise PatchError("%s: type name string not found" % rule)
+            raise PatchError("%s: anchor string not found" % rule)
         descs = []
         for d in range(0, len(sl) - 32, 4):
             flags = u32(sl, d)
@@ -426,7 +416,7 @@ class Resolver:
             if (u32(sl, d + 20) & 0xFFFF) != 1 or u32(sl, d + 24) != 4:
                 continue
             descs.append(d)
-        desc = self.expect_one(descs, rule + " (descriptor)")
+        desc = self.expect_one(descs, rule + " (desc)")
         accessor = desc + 12 + struct.unpack_from("<i", sl, desc + 12)[0]
         acc_va = self.m.va(accessor)
         prologue = [0xA9BE4FF4, 0xA9017BFD, 0x910043FD,
@@ -452,20 +442,18 @@ class Resolver:
         start = self.expect_one(hits, rule)
         old = sl[start:start + 0x44]
         new_words = [
-            0xF900003F,   # str  xzr, [x1]
-            0x52800022,   # mov  w2, #1
-            0x39002022,   # strb w2, [x1, #8]
-            0x3900243F,   # strb wzr, [x1, #9]
-            0xAA0103E0,   # mov  x0, x1
+            0xF900003F,
+            0x52800022,
+            0x39002022,
+            0x3900243F,
+            0xAA0103E0,
             RET,
         ]
         new_words += [0xD503201F] * ((len(old) // 4) - len(new_words))
-        self.add(start, old, b"".join(w2b(w) for w in new_words),
-                 "LicenseStatus assign -> active(nil)", "status")
+        self.add(start, old, b"".join(w2b(w) for w in new_words), "r4", "r4")
 
-    # -- rule: Sparkle beta-feed override ------------------------------------
-    def resolve_sparkle_feed_override(self):
-        rule = "Sparkle feedURLStringForUpdater override"
+    def resolve_r5(self):
+        rule = "r5"
         sl = self.m.slice
         sel = b"feedURLStringForUpdater:\0"
         sel_hits = []
@@ -474,8 +462,7 @@ class Resolver:
             sel_hits.append(i)
             i = sl.find(sel, i + 1)
         if len(sel_hits) != 1:
-            raise PatchError("%s: selector string found %d times (expected 1)"
-                             % (rule, len(sel_hits)))
+            raise PatchError("%s: anchor 1 found %d times" % (rule, len(sel_hits)))
         sel_va = self.m.va(sel_hits[0])
         key = b"updates.previewChannelEnabled\0"
         key_hits = []
@@ -484,12 +471,9 @@ class Resolver:
             key_hits.append(i)
             i = sl.find(key, i + 1)
         if len(key_hits) != 1:
-            raise PatchError("%s: key string found %d times (expected 1)"
-                             % (rule, len(key_hits)))
+            raise PatchError("%s: anchor 2 found %d times" % (rule, len(key_hits)))
         key_va = self.m.va(key_hits[0])
 
-        # Selector name string lives in __objc_methname; relative method-list
-        # entries reference a selector slot in __objc_selrefs.
         _sva, ssize, soff = self.m.section_range("__objc_selrefs")
         slots = set()
         for so in range(soff, min(soff + ssize, len(sl)) - 7, 8):
@@ -541,15 +525,14 @@ class Resolver:
                              % (rule, imp))
         old = sl[start:start + 8]
         new = w2b(mov_x_zero(0)) + w2b(RET)
-        self.add(start, old, new,
-                 "Sparkle feed override -> nil (beta feed inert)", "sparkle")
+        self.add(start, old, new, "r5", "r5")
 
     def resolve_all(self):
-        self.resolve_verifier()
-        self.resolve_licensed_sync()
-        self.resolve_licensed_init()
-        self.resolve_license_status_assign()
-        self.resolve_sparkle_feed_override()
+        self.resolve_r1()
+        self.resolve_r2()
+        self.resolve_r3()
+        self.resolve_r4()
+        self.resolve_r5()
         self.sites.sort(key=lambda s: s.off)
         for a, b in zip(self.sites, self.sites[1:]):
             if a.off + len(a.new) > b.off:
@@ -596,27 +579,23 @@ def helpers_loosened(helpers):
 
 
 def edit_plist(app, feed_url=MAX_APPCAST_URL, sparkle_key=None):
-    """Point Sparkle at feed_url, optionally set SUPublicEDKey, and loosen the
-    helper requirement."""
     path, info, fmt = load_plist(app)
     changed = False
     cur = info.get("SUFeedURL")
     if cur is not None and cur != feed_url:
         info["SUFeedURL"] = feed_url
         changed = True
-        print("  plist    patched                      Sparkle SUFeedURL %s -> %s"
-              % (cur, feed_url))
+        print("  plist    patched                      SUFeedURL")
     if sparkle_key is not None and info.get("SUPublicEDKey") != sparkle_key:
         info["SUPublicEDKey"] = sparkle_key
         changed = True
-        print("  plist    patched                      Sparkle SUPublicEDKey")
+        print("  plist    patched                      SUPublicEDKey")
     want_auto = expected_auto(feed_url)
     cur_auto = info.get("SUEnableAutomaticChecks")
     if cur_auto is not want_auto:
         info["SUEnableAutomaticChecks"] = want_auto
         changed = True
-        print("  plist    patched                      Sparkle SUEnableAutomaticChecks "
-              "%s -> %s" % (cur_auto, str(want_auto).lower()))
+        print("  plist    patched                      SUEnableAutomaticChecks")
     priv = info.get("SMPrivilegedExecutables")
     if isinstance(priv, dict):
         for name in list(priv):
@@ -624,8 +603,7 @@ def edit_plist(app, feed_url=MAX_APPCAST_URL, sparkle_key=None):
             if priv[name] != want:
                 priv[name] = want
                 changed = True
-                print("  plist    patched                      SMPrivilegedExecutables "
-                      "helper requirement loosened")
+                print("  plist    patched                      SMPrivilegedExecutables")
     if changed:
         with open(path, "wb") as fh:
             plistlib.dump(info, fh, fmt=fmt)
@@ -689,7 +667,7 @@ def ensure_backup(app, version, build, entitlements):
 
 
 def app_running(app):
-    exe = os.path.basename(binary_path(app))
+    exe = re.escape(os.path.basename(binary_path(app)))
     res = subprocess.run(["pgrep", "-f", "MacOS/%s$" % exe],
                          capture_output=True, text=True)
     return bool(res.stdout.strip())
@@ -757,16 +735,16 @@ def main():
         print("target   : %s" % app)
         print("version  : %s (%s)" % (version, build))
 
-        injected = injected_present(app)
+        unexpected = unexpected_dylib_present(app)
 
         if mode == "revert":
             bak_dir = backup_path(version, build)
             bak = os.path.join(bak_dir, BACKUP_BINARY)
             if not os.path.exists(bak):
                 raise PatchError("no backup at %s" % bak)
-            if injected:
-                raise PatchError("refusing to revert a bundle with an injected "
-                                 "dylib (%s); start from pristine" % injected)
+            if unexpected:
+                raise PatchError("refusing to revert bundle (%s); "
+                                 "start from pristine" % unexpected)
             with open(bak, "rb") as fh:
                 original = fh.read()
             with open(binary_path(app), "wb") as fh:
@@ -799,8 +777,8 @@ def main():
             print("slice    : arm64 at file offset 0x%X" % m_cur.slice_file_off)
             if used_backup:
                 print("reference: pristine backup (%s)" % ref_file)
-            print("precheck : %s" % ("INJECTED (%s)" % injected if injected else "clean"))
-            ok = not injected
+            print("precheck : %s" % ("UNEXPECTED (%s)" % unexpected if unexpected else "clean"))
+            ok = not unexpected
             done = todo = 0
             for s in sites:
                 cur = m_cur.slice[s.off:s.off + len(s.new)]
@@ -821,16 +799,11 @@ def main():
                                  "patched state")
             return
 
-        if injected:
-            raise PatchError("refusing to patch a bundle with an injected dylib "
-                             "(%s); start from a pristine vendor DMG" % injected)
+        if unexpected:
+            raise PatchError("refusing to patch bundle (%s); "
+                             "start from pristine" % unexpected)
         m, sites = resolve_for_app(app)
         print("slice    : arm64 at file offset 0x%X" % m.slice_file_off)
-        if mode == "list":
-            for s in sites:
-                print("0x%08X  %-24s -> %-24s %s"
-                      % (s.off, s.old.hex(), s.new.hex(), s.label))
-            return
 
         for s in sites:
             cur = m.slice[s.off:s.off + len(s.old)]

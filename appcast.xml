@@ -5,15 +5,15 @@
     <description>Automated macOS builds.</description>
     <language>en</language>
     <item>
-      <title>1.25.0</title>
-      <pubDate>Mon, 21 Dec 2026 00:41:12 GMT</pubDate>
-      <sparkle:version>432</sparkle:version>
-      <sparkle:shortVersionString>1.25.0</sparkle:shortVersionString>
+      <title>1.26.0</title>
+      <pubDate>Wed, 23 Dec 2026 10:20:57 GMT</pubDate>
+      <sparkle:version>445</sparkle:version>
+      <sparkle:shortVersionString>1.26.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/oenderg/burrow/releases/download/v1.25.0/Burrow-1.25.0.dmg"
-                 length="40172663"
+      <enclosure url="https://github.com/oenderg/burrow/releases/download/v1.26.0/Burrow-1.26.0.dmg"
+                 length="41731018"
                  type="application/octet-stream"
-                 sparkle:edSignature="wAzzZVBfGWfW7uIOUmf0LMCnOnoKEndPpuXV6Who5HNpksWuVCCTJAQ7SD//YmzJzmxillpyy/lJg7YwhdUlDQ==" />
+                 sparkle:edSignature="Kinz6wQsbRPLljCn5SpdUeiMZpvHu8JKSxjxQGnlfdh920PtVI+AlUPa26pSfz/W2Et3dudxVN2AuVL1+osrCw==" />
     </item>
   </channel>
 </rss>
